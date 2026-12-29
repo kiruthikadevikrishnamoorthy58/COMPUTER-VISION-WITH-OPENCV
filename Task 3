@@ -1,0 +1,93 @@
+import cv2, numpy as np, os, pytesseract, difflib
+from skimage import data
+from skimage.feature import Cascade
+
+os.makedirs("out3", exist_ok=True)
+
+def make_card(name, idno, angle, seed):
+    """Synthetic (fake) ID card, tilted and noisy."""
+    r = np.random.default_rng(seed)
+    card = np.full((400, 640), 255, np.uint8)
+    cv2.rectangle(card, (3, 3), (636, 396), 0, 3)
+    for i, t in enumerate(["SAMPLE ID CARD", f"Name: {name}", f"ID No: {idno}", "Course: Computer Vision"]):
+        cv2.putText(card, t, (30, 60+i*70), cv2.FONT_HERSHEY_SIMPLEX, 0.9, 0, 2)
+    canvas = np.full((600, 850), 60, np.uint8)
+    canvas[100:500, 105:745] = card
+    M = cv2.getRotationMatrix2D((425, 300), angle, 1)
+    img = cv2.warpAffine(canvas, M, (850, 600), borderValue=60)
+    return np.clip(img + r.normal(0, 10, img.shape), 0, 255).astype(np.uint8)
+
+def correct(img):
+    """Denoise, find the card boundary, remove the tilt."""
+    den = cv2.medianBlur(img, 3)
+    _, th = cv2.threshold(den, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    c = max(cv2.findContours(th, 0, 2)[0], key=cv2.contourArea)
+    (cx, cy), (w, h), a = cv2.minAreaRect(c)
+    while a > 45: a, w, h = a-90, h, w
+    while a < -45: a, w, h = a+90, h, w
+    M = cv2.getRotationMatrix2D((cx, cy), a, 1)
+    rot = cv2.warpAffine(den, M, img.shape[::-1])
+    return cv2.getRectSubPix(rot, (int(w)-10, int(h)-10), (cx, cy)), a
+
+samples = [("ANITHA R", "CV1001", 8), ("BALA K", "CV1002", -6), ("DIVYA S", "CV1003", 12)]
+scores = []
+for i, (name, idno, ang) in enumerate(samples, 1):
+    raw = make_card(name, idno, ang, i)
+    fixed, a = correct(raw)
+    # Segmentation: group letters into text-line boxes
+    inv = cv2.threshold(fixed, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)[1]
+    blobs = cv2.dilate(inv, cv2.getStructuringElement(cv2.MORPH_RECT, (25, 5)))
+    boxed = cv2.cvtColor(fixed, cv2.COLOR_GRAY2BGR)
+    for c in cv2.findContours(blobs, 0, 2)[0]:
+        x, y, w, h = cv2.boundingRect(c)
+        if w > 80 and h < 80: cv2.rectangle(boxed, (x, y), (x+w, y+h), (0, 0, 255), 2)
+    # OCR and accuracy
+    text = " ".join(pytesseract.image_to_string(fixed, config="--psm 6").split())
+    truth = f"SAMPLE ID CARD Name: {name} ID No: {idno} Course: Computer Vision"
+    acc = difflib.SequenceMatcher(None, truth, text).ratio()*100
+    scores.append(acc)
+    print(f"Card {i}: skew={a:.1f} deg, OCR accuracy={acc:.1f}%\n  text: {text}")
+    view = cv2.cvtColor(cv2.resize(raw, (640, 420)), cv2.COLOR_GRAY2BGR)
+    cv2.imwrite(f"out3/card{i}.jpg", np.hstack([view, cv2.resize(boxed, (640, 420))]))
+print(f"Average OCR accuracy: {np.mean(scores):.1f}%")
+
+# Face detection + LBP features + matching
+det = Cascade(data.lbp_frontal_face_cascade_filename())
+def face_features(gray):
+    faces = det.detect_multi_scale(gray, scale_factor=1.2, step_ratio=1, min_size=(60, 60), max_size=(400, 400))
+    if not faces: return None, None
+    d = max(faces, key=lambda d: d["width"]*d["height"])
+    box = (d["c"], d["r"], d["width"], d["height"])
+    x, y, w, h = box
+    f = cv2.equalizeHist(cv2.resize(gray[y:y+h, x:x+w], (128, 128))).astype(int)
+    code = sum((np.roll(f, s, (0, 1)) >= f) << k for k, s in enumerate(
+        [(1,1),(1,0),(1,-1),(0,-1),(-1,-1),(-1,0),(-1,1),(0,1)]))
+    hist = [np.histogram(code[r:r+16, c:c+16], 256, (0, 256))[0] for r in range(0, 128, 16) for c in range(0, 128, 16)]
+    return (np.concatenate(hist)/256).astype(np.float32), box
+
+person = cv2.cvtColor(data.astronaut(), cv2.COLOR_RGB2GRAY)   # public sample photo
+enrolled, (x, y, w, h) = face_features(person)
+shown = cv2.cvtColor(person, cv2.COLOR_GRAY2BGR)
+cv2.rectangle(shown, (x, y), (x+w, y+h), (0, 255, 0), 3)
+cv2.imwrite("out3/face.jpg", shown)
+
+M = cv2.getRotationMatrix2D((256, 256), 5, 1)
+tests = {"brighter": (cv2.convertScaleAbs(person, alpha=1.1, beta=20), True),
+         "blurred": (cv2.GaussianBlur(person, (5, 5), 0), True),
+         "rotated 5 deg": (cv2.warpAffine(person, M, (512, 512)), True)}
+others = data.lfw_subset()                       # small public face set
+for n in (0, 30, 60):
+    big = cv2.resize((others[n]*255).astype(np.uint8) if others.max() <= 1 else others[n].astype(np.uint8), (128, 128))
+    f = cv2.equalizeHist(big).astype(int)
+    tests[f"different face {n}"] = (cv2.copyMakeBorder(big, 60, 60, 60, 60, cv2.BORDER_REPLICATE), False)
+
+THRESHOLD, correct_n, total = 0.60, 0, 0
+for label, (img, same) in tests.items():
+    feat, _ = face_features(img)
+    if feat is None:
+        print(f"{label}: no face detected (not scored)"); continue
+    score = cv2.compareHist(enrolled, feat, cv2.HISTCMP_INTERSECT)/64
+    match = score >= THRESHOLD
+    total += 1; correct_n += (match == same)
+    print(f"{label:18s} similarity={score:.2f} -> {'MATCH' if match else 'NO MATCH'}")
+print(f"Matching accuracy: {correct_n}/{total}")
