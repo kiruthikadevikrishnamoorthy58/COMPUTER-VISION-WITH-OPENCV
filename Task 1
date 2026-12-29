@@ -1,0 +1,77 @@
+import cv2, numpy as np, glob, os
+
+def make_scene(seed):
+    """Practice image (road, buildings, cars, people). Used only if no photos are given."""
+    r = np.random.default_rng(seed)
+    img = np.full((480, 640, 3), (210, 180, 150), np.uint8)
+    for x in range(10, 600, 130):
+        h = int(r.integers(120, 220))
+        cv2.rectangle(img, (x, 280-h), (x+100, 280), (90, 110, 130), -1)
+        for wy in range(280-h+15, 260, 35):
+            for wx in range(x+12, x+80, 30):
+                cv2.rectangle(img, (wx, wy), (wx+16, wy+20), (60, 50, 40), -1)
+    cv2.rectangle(img, (0, 280), (640, 480), (70, 70, 70), -1)
+    for x in range(20, 640, 100):
+        cv2.line(img, (x, 390), (x+50, 390), (255, 255, 255), 6)
+    for x in (int(r.integers(40, 180)), int(r.integers(300, 440))):
+        cv2.rectangle(img, (x, 320), (x+120, 360), (30, 30, 200), -1)
+        cv2.circle(img, (x+25, 362), 14, (10, 10, 10), -1)
+        cv2.circle(img, (x+95, 362), 14, (10, 10, 10), -1)
+    px = int(r.integers(560, 600))
+    cv2.circle(img, (px, 262), 9, (30, 60, 90), -1)
+    cv2.rectangle(img, (px-8, 272), (px+8, 325), (40, 120, 40), -1)
+    noise = r.normal(0, 12, img.shape)
+    return np.clip(img*0.7 + noise, 0, 255).astype(np.uint8)   # dark + noisy
+
+os.makedirs("out1", exist_ok=True)
+files = sorted(glob.glob("images/*.jpg"))
+images = [cv2.imread(f) for f in files] or [make_scene(i) for i in range(5)]
+
+hog = cv2.HOGDescriptor()
+hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+
+for i, img in enumerate(images, 1):
+    # Preprocessing: resize, colour conversion, noise removal, contrast
+    img = cv2.resize(img, (640, 480))
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    clean = cv2.medianBlur(gray, 5)
+    enhanced = cv2.createCLAHE(2.0, (8, 8)).apply(clean)
+    # Low level: edges
+    edges = cv2.Canny(enhanced, 80, 160)
+    # Mid level: segmentation and features
+    _, mask = cv2.threshold(enhanced, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    cnts, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    kps = cv2.ORB_create(500).detect(enhanced, None)
+    feat = cv2.drawKeypoints(img, kps, None, color=(0, 255, 0))
+    # High level: identify objects (simple size/shape rules + HOG people detector)
+    result, counts = img.copy(), {"building/window": 0, "vehicle": 0, "person": 0}
+    seen = set()
+    for c in cnts:
+        x, y, w, h = cv2.boundingRect(c)
+        if y < 280 and w > 70 and h > 90: label = "building/window"
+        else: continue
+        if (x//20, y//20, label) in seen: continue
+        seen.add((x//20, y//20, label))
+        counts[label] += 1
+        cv2.rectangle(result, (x, y), (x+w, y+h), (0, 255, 255), 2)
+        cv2.putText(result, label, (x, y-4), 0, 0.5, (0, 255, 255), 1)
+    # vehicles: brightly coloured blobs on the road
+    sat = cv2.cvtColor(cv2.medianBlur(img, 9), cv2.COLOR_BGR2HSV)[:, :, 1]
+    for c in cv2.findContours(((sat > 140)*255).astype(np.uint8), 0, 2)[0]:
+        x, y, w, h = cv2.boundingRect(c)
+        if y > 290 and w > 80 and h > 25:
+            counts["vehicle"] += 1
+            cv2.rectangle(result, (x, y), (x+w, y+h), (0, 255, 0), 2)
+            cv2.putText(result, "vehicle", (x, y-4), 0, 0.5, (0, 255, 0), 1)
+    boxes, _ = hog.detectMultiScale(img, winStride=(8, 8))
+    for (x, y, w, h) in boxes:
+        counts["person"] += 1
+        cv2.rectangle(result, (x, y), (x+w, y+h), (255, 0, 255), 2)
+    road = np.mean(cv2.cvtColor(cv2.medianBlur(img, 15), cv2.COLOR_BGR2HSV)[400:, :, 1]) < 80
+    scene = "urban road scene" if road else "other scene"
+    print(f"Image {i}: keypoints={len(kps)}, contours={len(cnts)}, objects={counts}, scene={scene}")
+    g = lambda a: cv2.cvtColor(a, cv2.COLOR_GRAY2BGR)
+    panel = [img, g(enhanced), g(edges), g(mask), feat, result]
+    for p, name in zip(panel, ["Original", "Enhanced", "Edges", "Segmented", "Features", "Objects"]):
+        cv2.putText(p, name, (10, 30), 0, 1, (0, 0, 255), 2)
+    cv2.imwrite(f"out1/result{i}.jpg", np.vstack([np.hstack(panel[:3]), np.hstack(panel[3:])]))
