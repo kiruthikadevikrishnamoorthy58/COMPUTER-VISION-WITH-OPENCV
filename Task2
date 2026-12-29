@@ -1,0 +1,62 @@
+import cv2, numpy as np, os
+
+CLASSES = ["road", "bridge", "building", "facility"]
+
+def make(cls, seed):
+    """Practice images; replace with real photos for a real inspection."""
+    r = np.random.default_rng(seed); j = lambda n=15: int(r.integers(-n, n))
+    img = np.full((256, 256), 170, np.uint8)
+    if cls == "road":
+        img[:] = 110
+        cv2.line(img, (128+j(), 0), (128+j(), 256), 230, 5)
+    elif cls == "bridge":
+        cv2.rectangle(img, (0, 90+j()), (256, 125), 80, -1)
+        for x in (50, 128, 206): cv2.rectangle(img, (x-10+j(8), 125), (x+10, 250), 90, -1)
+    elif cls == "building":
+        cv2.rectangle(img, (40+j(), 20+j()), (215, 250), 120, -1)
+        for y in range(45, 220, 45):
+            for x in range(60, 180, 45): cv2.rectangle(img, (x, y), (x+25, y+28), 50, -1)
+    else:   # public facility: water tank
+        cv2.circle(img, (128+j(), 80+j()), 55, 90, -1)
+        for x in (95, 160): cv2.line(img, (x, 125), (x+j(), 250), 70, 9)
+    pts = np.array([[60+j(30)+i*25, 180+j(20)] for i in range(5)])
+    cv2.polylines(img, [pts], False, 20, 2)   # a crack
+    return np.clip(img + r.normal(0, 8, img.shape), 0, 255).astype(np.uint8)
+
+hog = cv2.HOGDescriptor((128, 128), (32, 32), (16, 16), (16, 16), 9)
+def features(img):
+    return hog.compute(cv2.resize(img, (128, 128))).flatten()
+
+# High level: train an SVM on 40 images per class, test on 10 unseen per class
+Xtr = np.array([features(make(c, s)) for c in CLASSES for s in range(40)], np.float32)
+ytr = np.repeat(np.arange(4), 40).astype(np.int32)
+svm = cv2.ml.SVM_create()
+svm.setKernel(cv2.ml.SVM_LINEAR)
+svm.train(Xtr, cv2.ml.ROW_SAMPLE, ytr)
+Xte = np.array([features(make(c, s)) for c in CLASSES for s in range(100, 110)], np.float32)
+acc = np.mean(svm.predict(Xte)[1].ravel() == np.repeat(np.arange(4), 10))
+
+os.makedirs("out2", exist_ok=True)
+for c in CLASSES:
+    img = make(c, 500)
+    # Low level
+    smooth = cv2.GaussianBlur(img, (5, 5), 0)
+    sharp = cv2.addWeighted(img, 1.5, smooth, -0.5, 0)
+    edges = cv2.Canny(smooth, 60, 150)
+    # Features: gradient strength (Sobel)
+    mag = cv2.magnitude(cv2.Sobel(smooth, cv2.CV_32F, 1, 0), cv2.Sobel(smooth, cv2.CV_32F, 0, 1))
+    # Mid level: black-hat highlights thin dark cracks
+    bh = cv2.morphologyEx(smooth, cv2.MORPH_BLACKHAT, np.ones((11, 11), np.uint8))
+    _, mask = cv2.threshold(bh, 35, 255, cv2.THRESH_BINARY)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    out = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    out[mask > 0] = (0, 0, 255)
+    pred = CLASSES[int(svm.predict(features(img)[None, :])[1][0, 0])]
+    damage = 100*np.count_nonzero(mask)/mask.size
+    print(f"{c:9s} -> predicted={pred:9s} damage={damage:.2f}%  mean gradient={mag.mean():.1f}")
+    g = lambda a: cv2.cvtColor(a, cv2.COLOR_GRAY2BGR)
+    panel = [g(img), g(sharp), g(edges), g(cv2.convertScaleAbs(mag, alpha=0.3)), g(mask), out]
+    for p, n in zip(panel, ["Input", "Sharpened", "Edges", "Gradient", "Damage mask", pred]):
+        cv2.putText(p, n, (6, 20), 0, 0.6, (0, 255, 255), 2)
+    cv2.imwrite(f"out2/{c}.jpg", np.vstack([np.hstack(panel[:3]), np.hstack(panel[3:])]))
+print(f"Test accuracy: {acc*100:.1f}% on 40 unseen practice images")
